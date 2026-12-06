@@ -1,0 +1,117 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+  publish:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dirlist-linux-*
+          path: dist
+          merge-multiple: true
+
+      # The image is pushed without a tag first: nothing can pull it by a tag
+      # before its binaries are checked against the tested ones.
+      - name: Push the image by digest, untagged
+        id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cmp dist/go-version-amd64.txt dist/go-version-arm64.txt
+          go_ver="$(cat dist/go-version-amd64.txt)"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --driver docker-container --use \
+            --driver-opt image=moby/buildkit:buildx-stable-1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --build-arg GO_IMAGE="golang:${go_ver}" \
+            --build-arg VERSION="$GITHUB_REF_NAME" --build-arg REVISION="$GITHUB_SHA" \
+            --build-arg SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" \
+            --annotation "index:io.dirlist.binary.sha256.amd64=$(cut -d' ' -f1 dist/sha256-amd64.txt)" \
+            --annotation "index:io.dirlist.binary.sha256.arm64=$(cut -d' ' -f1 dist/sha256-arm64.txt)" \
+            --annotation "index:io.dirlist.seccomp=$(jq -c . dirlist-seccomp.json)" \
+            --provenance=false \
+            --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true,rewrite-timestamp=true" \
+            --metadata-file "$RUNNER_TEMP/image.json" .
+          digest="$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image.json")"
+          echo "name=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify both pushed binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          repo="${NAME#ghcr.io/}"
+          type=application/vnd.oci.image.index.v1+json
+          token="$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull" | jq -er .token)"
+          curl -fsS -H "Authorization: Bearer $token" -H "Accept: $type" \
+            -o "$RUNNER_TEMP/index.json" "https://ghcr.io/v2/$repo/manifests/$DIGEST"
+          test "sha256:$(sha256sum < "$RUNNER_TEMP/index.json" | cut -d' ' -f1)" = "$DIGEST"
+          for arch in amd64 arm64; do
+            child="$(jq -er --arg arch "$arch" '
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)]
+              | select(length == 1) | .[0].digest | select(test("^sha256:[0-9a-f]{64}$"))
+            ' "$RUNNER_TEMP/index.json")"
+            id="$(docker create --platform "linux/$arch" "$NAME@$child")"
+            docker cp "$id:/dirlist" "$RUNNER_TEMP/pushed-$arch"
+            docker rm "$id" > /dev/null
+            echo "$(cut -d' ' -f1 "dist/sha256-$arch.txt")  $RUNNER_TEMP/pushed-$arch" | sha256sum -c -
+          done
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+
+      # Last: a tag-following deployment can pull the release only once it is
+      # verified and attested. The checked index is copied byte for byte, so
+      # the tag names exactly the digest verified above.
+      - name: Tag the verified and attested index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          repo="${NAME#ghcr.io/}"
+          type=application/vnd.oci.image.index.v1+json
+          token="$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull,push" | jq -er .token)"
+          for tag in "$GITHUB_REF_NAME" latest; do
+            tagged="$(curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $type" \
+              --data-binary "@$RUNNER_TEMP/index.json" -D - -o /dev/null \
+              "https://ghcr.io/v2/$repo/manifests/$tag" |
+              tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" { print $2 }')"
+            test "$tagged" = "$DIGEST"
+          done
+          {
+            echo "$NAME:$GITHUB_REF_NAME = $NAME:latest = $NAME@$DIGEST"
+            echo "Go: $(cat dist/go-version-amd64.txt)"
+            echo '~~~'
+            cat dist/sha256-*.txt dist/memory-*.txt
+            sha256sum dirlist-seccomp.json
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"

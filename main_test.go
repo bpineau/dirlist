@@ -93,15 +93,6 @@ func TestParse(t *testing.T) {
 	})
 }
 
-func TestFromEnvironmentSetError(t *testing.T) {
-	f := flag.NewFlagSet("test", flag.ContinueOnError)
-	f.Int("port", 8080, "port")
-	err := fromEnvironment(f, mapEnv(map[string]string{"DIRLIST_PORT": "notanint"}))
-	if err == nil || !strings.Contains(err.Error(), "DIRLIST_PORT") {
-		t.Fatalf("got %v, want invalid DIRLIST_PORT", err)
-	}
-}
-
 func TestRunContextErrors(t *testing.T) {
 	t.Run("help exits 0", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
@@ -167,7 +158,7 @@ func TestRunContextCleanLifecycle(t *testing.T) {
 		t.Fatalf("got exit code %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 	logs := stdout.String()
-	if !strings.Contains(logs, "msg=start") || !strings.Contains(logs, "msg=stop") {
+	if !strings.Contains(logs, "start version=") || !strings.Contains(logs, "stop") {
 		t.Fatalf("expected start and stop logs, got %q", logs)
 	}
 }
@@ -189,11 +180,10 @@ func TestServeEndToEnd(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	srv := newServer(ln.Addr().String(), newHandler(root))
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- serve(ctx, srv, ln)
+		errCh <- serve(ctx, &handler{root: root}, ln)
 	}()
 
 	resp, err := http.Get("http://" + ln.Addr().String() + "/hello.txt")
@@ -222,8 +212,7 @@ func TestServeListenerError(t *testing.T) {
 	}
 	ln.Close()
 
-	srv := newServer(ln.Addr().String(), http.NotFoundHandler())
-	if err := serve(context.Background(), srv, ln); err == nil {
+	if err := serve(context.Background(), http.NotFoundHandler(), ln); err == nil {
 		t.Fatal("expected error when listener is already closed")
 	}
 }

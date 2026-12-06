@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -57,7 +59,7 @@ func setupFixture(t *testing.T) (http.Handler, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { root.Close() })
-	return newHandler(root), dir
+	return &handler{root: root}, dir
 }
 
 func assertCommonHeaders(t *testing.T, h http.Header) {
@@ -91,6 +93,15 @@ func TestMethods(t *testing.T) {
 		}
 		assertCommonHeaders(t, rec.Header())
 	}
+
+	// Non-empty body on GET is rejected with 400.
+	bodyReq := httptest.NewRequest(http.MethodGet, "/", strings.NewReader("unexpected"))
+	bodyRec := httptest.NewRecorder()
+	h.ServeHTTP(bodyRec, bodyReq)
+	if bodyRec.Code != http.StatusBadRequest {
+		t.Errorf("GET with body = %d, want 400", bodyRec.Code)
+	}
+	assertCommonHeaders(t, bodyRec.Header())
 
 	// HEAD on listing returns exact Content-Length and empty body.
 	getRec := httptest.NewRecorder()
@@ -187,8 +198,8 @@ func TestSubdirectoriesAndRedirects(t *testing.T) {
 	if !strings.Contains(body, `href="../"`) {
 		t.Errorf("subdirectory should include ../ link")
 	}
-	if !strings.Contains(body, `<a href="/">/</a><a href="/sub/">sub/</a>`) {
-		t.Errorf("missing breadcrumbs in:\n%s", body)
+	if !strings.Contains(body, `<h1>Index of /sub/</h1>`) {
+		t.Errorf("missing subdirectory heading in:\n%s", body)
 	}
 	if !strings.Contains(body, `href="./deep/"`) || !strings.Contains(body, `href="./nested.txt"`) {
 		t.Errorf("missing nested entries in:\n%s", body)
@@ -402,11 +413,11 @@ func TestSorting(t *testing.T) {
 
 func TestSortCaseTieBreaker(t *testing.T) {
 	entries := []entry{
-		{Name: "foo.txt"},
-		{Name: "Foo.txt"},
+		{name: "foo.txt"},
+		{name: "Foo.txt"},
 	}
 	sortEntries(entries, "name")
-	if entries[0].Name != "Foo.txt" || entries[1].Name != "foo.txt" {
+	if entries[0].name != "Foo.txt" || entries[1].name != "foo.txt" {
 		t.Fatalf("unexpected tie-break order: %+v", entries)
 	}
 }
@@ -428,7 +439,7 @@ func TestSpecialFilenamesEscapedAndDownloadable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	h := newHandler(root)
+	h := &handler{root: root}
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
@@ -459,7 +470,7 @@ func TestSpecialFilenamesEscapedAndDownloadable(t *testing.T) {
 	}
 }
 
-func TestFormatSize(t *testing.T) {
+func TestAppendSize(t *testing.T) {
 	cases := []struct {
 		n    int64
 		want string
@@ -474,8 +485,37 @@ func TestFormatSize(t *testing.T) {
 		{3 * 1024 * 1024 * 1024 * 1024, "3.0 TiB"},
 	}
 	for _, tc := range cases {
-		if got := formatSize(tc.n); got != tc.want {
-			t.Errorf("formatSize(%d) = %q, want %q", tc.n, got, tc.want)
+		var buf bytes.Buffer
+		appendSize(&buf, tc.n)
+		if got := buf.String(); got != tc.want {
+			t.Errorf("appendSize(%d) = %q, want %q", tc.n, got, tc.want)
+		}
+	}
+}
+
+func BenchmarkServeDir100(b *testing.B) {
+	dir := b.TempDir()
+	for i := range 100 {
+		name := fmt.Sprintf("file-%03d.bin", i)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("data"), 0o600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer root.Close()
+	h := &handler{root: root}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("status %d", rec.Code)
 		}
 	}
 }
