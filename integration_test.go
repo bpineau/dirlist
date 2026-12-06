@@ -148,12 +148,16 @@ func traceBinary(t *testing.T, dir, binary, srvDir string) {
 
 	tracePath := filepath.Join(dir, "syscalls.trace")
 	cmd := exec.Command("strace", "-f", "-qq", "-s", "0", "-o", tracePath, binary, "--listen", addr, "--root", srvDir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start strace: %v", err)
 	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	})
 	waitHTTP(t, addr)
 	exerciseHTTP(t, "http://"+addr)
-	_ = cmd.Process.Signal(syscall.SIGTERM)
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 	_ = cmd.Wait()
 
 	data, err := os.ReadFile(tracePath)
